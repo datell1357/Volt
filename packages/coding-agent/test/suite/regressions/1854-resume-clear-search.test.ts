@@ -173,6 +173,7 @@ async function startVoltR(): Promise<Picker> {
 					(onProgress, query) =>
 						query ? SessionManager.searchAll(query, sessionDir) : SessionManager.listAll(sessionDir, onProgress),
 					join(agentDir, "scratch"),
+					cwd,
 				),
 			);
 			cleanups.push(async () => {
