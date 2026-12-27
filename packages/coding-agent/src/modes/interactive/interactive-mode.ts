@@ -1731,6 +1731,11 @@ export class InteractiveMode {
 			return undefined;
 		}
 
+		// An unreadable file looks like a fresh install, but recording the version would make shutdown's flush fail.
+		if (this.settingsManager.getLoadError("global") !== null) {
+			return undefined;
+		}
+
 		const lastVersion = this.settingsManager.getLastChangelogVersion();
 		const changelogPath = getChangelogPath();
 		const entries = parseChangelog(changelogPath);
