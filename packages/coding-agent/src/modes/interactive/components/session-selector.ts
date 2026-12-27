@@ -14,6 +14,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import { CONVERSATION_STILL_OPEN } from "../../../core/conversation-log/conversation-lock.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -31,6 +32,9 @@ type SessionScope = "current" | "all";
 
 /** The most sessions the list shows (one line each). */
 const MOST_SESSIONS = 10;
+
+/** Why a session of another folder is not deleted, in every picker. */
+export const OTHER_FOLDER_DELETE_REFUSAL = "Only sessions of this folder can be deleted here";
 
 /** One session the selector lists. */
 export interface SessionSelectorItem extends SearchableSession {
@@ -724,6 +728,8 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	private mode: "list" | "rename" = "list";
 	private renameInput = new Input();
 	private renameTarget: SessionSelectorItem | null = null;
+	/** A rename is being saved: a second one would be refused by the lock the first holds. */
+	private renaming = false;
 
 	// Focusable implementation - propagate to sessionList for IME cursor positioning
 	private _focused = false;
@@ -906,7 +912,10 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 
 	private showFailure(action: "delete" | "rename", error: unknown): void {
 		const message = error instanceof Error ? error.message : String(error);
-		this.header.setStatusMessage({ type: "error", message: `Failed to ${action}: ${message}` }, 3000);
+		this.header.setStatusMessage(
+			{ type: "error", message: `Failed to ${action}: ${message}` },
+			message === CONVERSATION_STILL_OPEN ? 6000 : 3000,
+		);
 	}
 
 	private enterRenameMode(session: SessionSelectorItem): void {
@@ -942,6 +951,7 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	}
 
 	private async confirmRename(value: string): Promise<void> {
+		if (this.renaming) return;
 		const next = value.trim();
 		if (!next) return;
 		const target = this.renameTarget;
@@ -957,12 +967,14 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 			return;
 		}
 
+		this.renaming = true;
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
 		} catch (error) {
 			this.showFailure("rename", error);
 		} finally {
+			this.renaming = false;
 			this.exitRenameMode();
 		}
 	}
