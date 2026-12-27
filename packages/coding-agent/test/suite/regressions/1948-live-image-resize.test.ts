@@ -2,15 +2,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import { createJimp } from "@jimp/core";
-import png from "@jimp/js-png";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { imageDimensions } from "../../../src/core/code-mode/images.ts";
 import type { Settings } from "../../../src/core/settings-manager.ts";
 import { createReadTool } from "../../../src/core/tools/read.ts";
+import { encodeSolidPng } from "../../utilities/test-images.ts";
 import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "../tui-harness.ts";
 
-const Image = createJimp({ formats: [png], plugins: [] });
 const wide = { width: 3200, height: 120 };
 const resized = { width: 2000, height: 75 };
 const small = { width: 32, height: 12 };
@@ -27,9 +25,9 @@ async function setup(autoResize: boolean, project?: Settings) {
 		},
 	});
 	onTestFinished(() => harness.cleanup());
-	const widePng = await new Image(wide).getBuffer("image/png");
+	const widePng = encodeSolidPng(wide.width, wide.height);
 	writeFileSync(join(harness.tempDir, "wide.png"), widePng);
-	writeFileSync(join(harness.tempDir, "small.png"), await new Image(small).getBuffer("image/png"));
+	writeFileSync(join(harness.tempDir, "small.png"), encodeSolidPng(small.width, small.height));
 	return { harness, widePng };
 }
 
