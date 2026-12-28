@@ -1,4 +1,4 @@
-import { createHash, randomInt } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -30,35 +30,33 @@ import { type ControlConnection, retainControlConnectionResource } from "./contr
 import { runPrReviewGit } from "./pr-review-git.ts";
 import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { resolveWorkspaceDirectory, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
-import { findStoredSessionLocation, type SessionPlacement, WorkspacePlacementIndex } from "./workspace-sessions.ts";
+import {
+	findStoredSessionLocation,
+	isDaemonCreatedWorktree,
+	predatesCheckout,
+	type SessionPlacement,
+	sameStoredSession,
+	WorkspacePlacementIndex,
+} from "./workspace-sessions.ts";
 import {
 	checkRegenerableOutput,
 	classifyWorktreeStatus,
 	hasRetainedWorktreeCheckout,
+	type StoredWorktreeSession,
 	WorktreeLifecycle,
 	WorktreeRestorePreflightError,
+	worktreeBindings,
 } from "./worktree-lifecycle.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
+import {
+	CHECKOUT_NONCE,
+	getWorktreesRoot,
+	getWorktreesRootSpellings,
+	worktreePathSpellings,
+	worktreesRootForPath,
+} from "./worktree-path.ts";
 
-/** join(agentDir, "worktrees") — sibling of sessions/, daemon/, trust.json. */
-export function getWorktreesRoot(agentDir: string): string {
-	let resolvedAgentDir = resolve(agentDir);
-	try {
-		resolvedAgentDir = realpathSync.native(resolvedAgentDir);
-	} catch {
-		// The agent directory may not exist yet during first-run path derivation.
-	}
-	return join(resolvedAgentDir, "worktrees");
-}
-
-/**
- * Both spellings of the worktrees root: through `agentDir` as configured, and
- * with its symlinks resolved. Text can name a checkout either way, so
- * redaction needs both.
- */
-export function getWorktreesRootSpellings(agentDir: string): string[] {
-	return [...new Set([join(resolve(agentDir), "worktrees"), getWorktreesRoot(agentDir)])];
-}
+export { getWorktreesRoot, getWorktreesRootSpellings, isPathUnderWorktreesRoot } from "./worktree-path.ts";
 
 export const WORKTREE_ID_PATTERN = IROH_REMOTE_WORKTREE_ID_PATTERN;
 const MAX_RECOVERY_CHECKOUTS = 32;
@@ -84,16 +82,22 @@ export function getWorkspaceWorktreesDir(agentDir: string, workspacePath: string
 }
 
 /**
- * Deterministic checkout path; the ONLY producer of checkout paths. Validates
- * the id and asserts the resolved path stays under the worktrees root — never
- * accepts a caller-supplied path.
+ * The only producer of checkout paths. New records get a host nonce; the unsuffixed
+ * path is the base against which lifecycle checks existing recorded layouts.
  */
-export function getWorktreeCheckoutPath(agentDir: string, workspacePath: string, worktreeId: string): string {
+export function getWorktreeCheckoutPath(
+	agentDir: string,
+	workspacePath: string,
+	worktreeId: string,
+	nonce?: string,
+): string {
 	if (!WORKTREE_ID_PATTERN.test(worktreeId)) {
 		throw new Error(`invalid worktree id: ${worktreeId}`);
 	}
+	if (nonce !== undefined && !CHECKOUT_NONCE.test(nonce)) throw new Error("invalid checkout nonce");
+	const name = nonce === undefined ? worktreeId : `${worktreeId}@${nonce}`;
 	const root = resolve(getWorktreesRoot(agentDir));
-	const checkoutPath = resolve(join(getWorkspaceWorktreesDir(agentDir, workspacePath), worktreeId));
+	const checkoutPath = resolve(join(getWorkspaceWorktreesDir(agentDir, workspacePath), name));
 	const rootPrefix = `${root}${sep}`;
 	const contained =
 		process.platform === "win32"
@@ -165,13 +169,6 @@ function isPathContained(root: string, path: string): boolean {
 	return resolvedPath === resolvedRoot || resolvedPath.startsWith(rootPrefix);
 }
 
-/** True when path is inside the daemon's worktrees root (a daemon-managed checkout or below). */
-export function isPathUnderWorktreesRoot(agentDir: string, path: string): boolean {
-	const root = resolve(getWorktreesRoot(agentDir));
-	const resolved = resolve(path);
-	return resolved !== root && isPathContained(root, resolved);
-}
-
 /**
  * Resolve the PARENT checkout of a daemon-managed worktree from the checkout's
  * `.git` gitdir pointer (`gitdir: <parent>/.git/worktrees/<id>`), without a
@@ -182,18 +179,13 @@ export function isPathUnderWorktreesRoot(agentDir: string, path: string): boolea
  * the daemon's records).
  */
 export function resolveWorktreeParentCheckout(agentDir: string, path: string): string | undefined {
-	if (!isPathUnderWorktreesRoot(agentDir, path)) {
-		return undefined;
-	}
-	const root = resolve(getWorktreesRoot(agentDir));
-	const relativeSegments = resolve(path)
-		.slice(root.length + 1)
-		.split(sep)
-		.filter((segment) => segment.length > 0);
+	const root = worktreesRootForPath(getWorktreesRootSpellings(agentDir), path);
+	if (!root) return undefined;
+	const relativeSegments = relative(root, path).split(sep);
 	if (relativeSegments.length < 2) {
 		return undefined;
 	}
-	// Layout: <root>/<workspace-segment>/<worktreeId>/...
+	// Layout: <root>/<workspace-segment>/<checkout>/...
 	const checkoutPath = join(root, relativeSegments[0] ?? "", relativeSegments[1] ?? "");
 	let gitFileContents: string;
 	try {
@@ -253,11 +245,11 @@ export interface SessionWorktreeLookupOptions {
 	/** A cwd the worktree must contain. */
 	readonly expectedCwd?: string;
 	/**
-	 * Where the session runs for the workspace, from its summary, for when it
-	 * has no binding; null when the workspace owns no such session. Read from
-	 * the default store when not given.
+	 * Where the session runs for the workspace, from its summary, even with
+	 * a binding; "missing" when last can reuse a binding or new must check for
+	 * a conflict after a confirmed miss, null for an invalid placement. Read the default store when omitted.
 	 */
-	readonly placement?: SessionPlacement | null;
+	readonly placement?: SessionPlacement | "missing" | null;
 }
 
 export interface WorktreeManagerOptions {
@@ -266,6 +258,8 @@ export interface WorktreeManagerOptions {
 	auditLogger: IrohRemoteAuditLogger;
 	/** Injectable for tests; defaults to a spawnProcess/waitForChildProcess wrapper. */
 	runGit?: WorktreeGitRunner;
+	/** Host-only randomness, injectable for path-sensitive Git fixtures. */
+	checkoutNonce?: () => string;
 	/** Max worktrees per workspace (default 16). */
 	maxWorktreesPerWorkspace?: number;
 	/** Whether a conversation worker hosts the session (wired to the daemon's worker registry). */
@@ -388,11 +382,41 @@ async function worktreeSessionSummary(ref: SessionReference) {
 	}
 }
 
+/** The active branch of the exact log validated by worktreeSessionSummary. */
+async function recordedWorkDirectory(ref: SessionReference) {
+	const session = await SessionManager.openReadOnly(ref);
+	try {
+		return foldWorkDirectory(session.getBranch());
+	} finally {
+		await session.closePersistence();
+	}
+}
+
+async function isWorktreeCreator(
+	record: IrohRemoteWorkspaceWorktree,
+	ref: SessionReference,
+	cwd: string,
+): Promise<boolean> {
+	const creator = record.createdBySessionRef;
+	if (record.createdBySessionId !== ref.sessionId || creator === null) return false;
+	if (creator !== undefined) return sameStoredSession(creator, ref);
+	// An older record names no store. An ID match alone cannot distinguish a namesake.
+	const move = await recordedWorkDirectory(ref);
+	return (
+		move?.managed === true &&
+		move.worktreeRoot !== undefined &&
+		isSamePath(move.worktreeRoot, record.path) &&
+		(move.worktreeId === undefined || move.worktreeId === record.id) &&
+		isSamePath(move.path, cwd)
+	);
+}
+
 export class WorktreeManager {
 	private readonly agentDir: string;
 	private readonly stateManager: IrohRemoteHostStateManager;
 	private readonly auditLogger: IrohRemoteAuditLogger;
 	private readonly runGit: WorktreeGitRunner;
+	private readonly checkoutNonce: () => string;
 	private readonly maxWorktreesPerWorkspace: number;
 	private readonly hasActiveRuntimeForSession: ((workspaceName: string, sessionId: string) => boolean) | undefined;
 	private readonly reserveSessionsForRemoval:
@@ -411,6 +435,7 @@ export class WorktreeManager {
 		this.stateManager = options.stateManager;
 		this.auditLogger = options.auditLogger;
 		this.runGit = options.runGit ?? createDefaultWorktreeGitRunner();
+		this.checkoutNonce = options.checkoutNonce ?? (() => randomBytes(8).toString("hex"));
 		this.maxWorktreesPerWorkspace = options.maxWorktreesPerWorkspace ?? DEFAULT_MAX_WORKTREES_PER_WORKSPACE;
 		this.hasActiveRuntimeForSession = options.hasActiveRuntimeForSession;
 		this.reserveSessionsForRemoval = options.reserveSessionsForRemoval;
@@ -430,32 +455,11 @@ export class WorktreeManager {
 				this.reviewSourceReservations.has(`${workspaceName}\0${id}`),
 			hasActiveSession: this.hasActiveRuntimeForSession,
 			reserveSessions: this.reserveSessionsForRemoval,
-			storedSessions: async (_workspace, record) => {
-				const sessionDir = getDefaultSessionDirPath(this.agentDir);
-				const sessions: Array<{ id: string; cwd: string; store: "default" | "custom" }> = (
-					existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))
-						? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
-						: []
-				).map((session) => ({ id: session.id, cwd: session.cwdKey, store: "default" }));
-				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
-				for (const ref of record.customSessionRefs ?? []) {
-					const summary = await worktreeSessionSummary(ref);
-					// A confirmed deletion accounts for the binding but leaves no cwd to protect.
-					located.add(ref.sessionId);
-					if (summary) sessions.push({ id: summary.id, cwd: summary.cwdKey, store: "custom" });
-				}
-				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
-				return sessions;
-			},
+			storedSessions: (_workspace, record) => this.storedSessions(record, "archive"),
 			creatorWorkDirectory: async (ref) => {
 				if (!(await worktreeSessionSummary(ref))) return undefined;
-				const session = await SessionManager.openReadOnly(ref);
-				try {
-					const recorded = foldWorkDirectory(session.getBranch());
-					return recorded?.worktreeRoot ? recorded.path : undefined;
-				} finally {
-					await session.closePersistence();
-				}
+				const recorded = await recordedWorkDirectory(ref);
+				return recorded?.worktreeRoot ? recorded.path : undefined;
 			},
 			regenerableIgnored: this.getRegenerableIgnoredPatterns,
 			now: this.now,
@@ -501,10 +505,10 @@ export class WorktreeManager {
 	}
 
 	private async restoreForResume(
-		workspaceName: string,
-		id: string,
+		expected: IrohRemoteWorkspaceWorktree,
 		preparation?: { sessionId?: string } & ({ token: symbol } | { publishLocalPin: () => void }),
 	): Promise<IrohRemoteWorkspaceWorktree | undefined> {
+		const { workspaceName, id } = expected;
 		for (let attempt = 0; ; attempt++) {
 			const result = await this.stateManager.runWorkspaceWorktreeLifecycle<
 				| { capacity: true }
@@ -516,7 +520,7 @@ export class WorktreeManager {
 				  }
 			>(workspaceName, async (current) => {
 				const record = current.worktrees.find((entry) => entry.id === id);
-				if (!record) return { result: { capacity: false } };
+				if (!record || record.path !== expected.path) return { result: { capacity: false } };
 				const key = `${workspaceName}\0${id}`;
 				if (
 					preparation &&
@@ -661,7 +665,7 @@ export class WorktreeManager {
 			baseRef?: string;
 			workingDirectory?: string;
 			signal?: AbortSignal;
-			prReviewLaunch?: PrReviewLaunch;
+			prReviewLaunch?: (checkoutPath: string) => PrReviewLaunch;
 			assertCurrent?: () => void;
 			/** Check out `branch` when it already exists locally, instead of failing; `baseRef` then only records the base. */
 			reuseBranch?: boolean;
@@ -691,7 +695,12 @@ export class WorktreeManager {
 				if (existing.filter(hasRetainedWorktreeCheckout).length >= this.maxWorktreesPerWorkspace) {
 					return { result: { ok: false, error: "worktree_limit_reached" } };
 				}
-				const checkoutPath = getWorktreeCheckoutPath(this.agentDir, registeredWorkspace.path, id);
+				const checkoutPath = getWorktreeCheckoutPath(
+					this.agentDir,
+					registeredWorkspace.path,
+					id,
+					this.checkoutNonce(),
+				);
 				if (existing.some((entry) => entry.id === id) || existsSync(checkoutPath)) {
 					return { result: { ok: false, error: "worktree_exists" } };
 				}
@@ -720,8 +729,8 @@ export class WorktreeManager {
 				});
 				options.signal?.throwIfAborted();
 				options.assertCurrent?.();
-				if (options.prReviewLaunch && options.prReviewLaunch.placement.cwd !== checkoutPath)
-					throw new Error("PR checkout placement changed");
+				const launch = options.prReviewLaunch?.(checkoutPath);
+				if (launch && launch.placement.cwd !== checkoutPath) throw new Error("PR checkout placement changed");
 				const reuse =
 					options.reuseBranch === true &&
 					!options.prReviewLaunch &&
@@ -787,7 +796,7 @@ export class WorktreeManager {
 					...(options.createdBySessionRef === undefined
 						? {}
 						: { createdBySessionRef: options.createdBySessionRef }),
-					...(options.prReviewLaunch ? { prReviewLaunches: [structuredClone(options.prReviewLaunch)] } : {}),
+					...(launch ? { prReviewLaunches: [structuredClone(launch)] } : {}),
 				};
 				return { result: { ok: true, worktree }, worktree };
 			});
@@ -1132,6 +1141,38 @@ export class WorktreeManager {
 		);
 	}
 
+	/** Listing omits proven stale bindings. Archival must also account for every directory before removal. */
+	private async storedSessions(record: IrohRemoteWorkspaceWorktree, purpose: "list" | "archive") {
+		const sessionDir = getDefaultSessionDirPath(this.agentDir);
+		const sessions: StoredWorktreeSession[] = [];
+		const located = new Set(record.defaultSessionIds);
+		if (existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))) {
+			const locations = listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true });
+			for (const session of await (purpose === "list" ? locations.catch(() => []) : locations)) {
+				const stale = predatesCheckout(record, session.created);
+				// A stale default conversation says nothing about an unknown store with the same id.
+				if (!stale) located.add(session.id);
+				sessions.push({ id: session.id, cwd: session.cwdKey, store: "default", stale });
+			}
+		}
+		const roots = record.customSessionRefs?.length ? worktreePathSpellings(this.agentDir, record.path) : [];
+		for (const ref of record.customSessionRefs ?? []) {
+			const read = worktreeSessionSummary(ref);
+			const summary = await (purpose === "list" ? read.catch(() => undefined) : read);
+			// A confirmed deletion accounts for the binding but leaves no cwd to protect.
+			located.add(ref.sessionId);
+			if (summary) {
+				const stale =
+					roots.some((root) => isPathContained(root, summary.cwdKey)) &&
+					predatesCheckout(record, new Date(summary.createdAt));
+				sessions.push({ id: summary.id, cwd: summary.cwdKey, store: ref, stale });
+			}
+		}
+		if (purpose === "archive" && record.sessionIds.some((id) => !located.has(id)))
+			throw new Error("session_directory");
+		return sessions;
+	}
+
 	/** The worktrees of `workspace`; `sourceRootPath` scopes by repository, shared across all its source checkouts. */
 	async list(workspace: IrohRemoteWorkspace, options: { sourceRootPath?: string } = {}): Promise<WorktreeStatus[]> {
 		const commonGitDir =
@@ -1170,8 +1211,13 @@ export class WorktreeManager {
 				aheadBehind = await this.computeAheadBehind(sourceRootPath, record);
 			}
 			const cleanupSkipped = this.lifecycle.cleanupSkipReason(record);
+			const bindings =
+				record.sessionIds.length && isDaemonCreatedWorktree(record)
+					? worktreeBindings(record, await this.storedSessions(record, "list"), "list")
+					: undefined;
 			statuses.push({
 				...record,
+				...bindings,
 				available,
 				...(dirty === undefined ? {} : { dirty }),
 				...(aheadBehind === undefined ? {} : { aheadBehind }),
@@ -1413,7 +1459,11 @@ export class WorktreeManager {
 										]),
 									};
 								}
-								if (isPathUnderWorktreesRoot(this.agentDir, record.path)) await removeLeftovers(record.path);
+								// Only a record under the recorded root permits deletion, never a physical alias.
+								const root = getWorktreesRoot(this.agentDir);
+								if (!isSamePath(root, record.path) && isPathContained(root, record.path)) {
+									await removeLeftovers(record.path);
+								}
 							}
 						} else {
 							try {
@@ -1537,18 +1587,17 @@ export class WorktreeManager {
 			if (signal?.aborted) return outcome();
 			if (parentSourceRootPath !== undefined) sourceRootPaths.add(parentSourceRootPath);
 			const workspaceDir = getWorkspaceWorktreesDir(this.agentDir, current.workspace.path);
-			const recordedPaths = new Set(
-				current.worktrees.flatMap((record) => [
-					resolve(record.path),
-					...(record.checkoutArchive ? [resolve(record.checkoutArchive.quarantinePath)] : []),
-				]),
-			);
+			const recordedPaths = current.allWorktrees.flatMap((record) => [
+				record.path,
+				...(record.checkoutArchive ? [record.checkoutArchive.quarantinePath] : []),
+			]);
 			if (existsSync(workspaceDir)) {
 				for (const entry of await readdir(workspaceDir, { withFileTypes: true })) {
 					if (signal?.aborted) return outcome();
 					if (!entry.isDirectory() || entry.name.includes(".orphan-")) continue;
 					const entryPath = resolve(join(workspaceDir, entry.name));
-					if (recordedPaths.has(entryPath)) continue;
+					// An adopted checkout can be nested under this directory and locked at its own root.
+					if (recordedPaths.some((path) => isPathContained(entryPath, path))) continue;
 					let removalLock: NativeFileLock | undefined;
 					try {
 						removalLock = tryAcquireWorktreeLock(this.agentDir, entryPath, false);
@@ -1628,28 +1677,22 @@ export class WorktreeManager {
 		return { removed: true };
 	}
 
-	private async findSessionWorktree(
-		workspaceName: string,
-		sessionId: string,
-		options: SessionWorktreeLookupOptions,
-	): Promise<IrohRemoteWorkspaceWorktree | undefined> {
-		const bound = await this.stateManager.findWorktreeForSession(workspaceName, sessionId);
-		const record =
-			bound ?? (await this.resolveSessionWorktreeByStoredCwd(workspaceName, sessionId, options.placement));
-		if (record && options.expectedCwd !== undefined && !isPathContained(record.path, options.expectedCwd)) {
-			throw new Error("Stored session cwd does not match its managed worktree binding");
-		}
-		return record;
-	}
-
 	/** Lookup used by conversation open/resume and relay preamble resolution. */
 	async resolveSessionWorktree(
 		workspaceName: string,
 		sessionId: string,
 		options: SessionWorktreeLookupOptions = {},
 	): Promise<IrohRemoteWorkspaceWorktree | undefined> {
-		const record = await this.findSessionWorktree(workspaceName, sessionId, options);
-		return record?.checkoutArchive ? this.restoreForResume(workspaceName, record.id) : record;
+		const record = await this.resolveSessionWorktreeByStoredCwd(workspaceName, sessionId, options.placement);
+		const { expectedCwd } = options;
+		if (
+			record &&
+			expectedCwd !== undefined &&
+			!worktreePathSpellings(this.agentDir, record.path).some((root) => isPathContained(root, expectedCwd))
+		) {
+			throw new Error("Stored session cwd does not match its managed worktree binding");
+		}
+		return record?.checkoutArchive ? this.restoreForResume(record) : record;
 	}
 
 	/**
@@ -1664,34 +1707,33 @@ export class WorktreeManager {
 	): Promise<() => void> {
 		// Local sessions can live in checkout-keyed or custom stores. Validate the
 		// exact store and generation even when an ID-only daemon binding exists.
-		const session = await SessionManager.openReadOnly(sessionRef);
-		let storedCwd: string;
-		try {
-			storedCwd = session.getCwd();
-		} finally {
-			await session.closePersistence();
-		}
-		const cwdReal = await realpathOrResolve(cwd);
+		const session = await worktreeSessionSummary(sessionRef);
+		if (!session) throw new Error("The stored session is unavailable");
+		// A tracked symlink doesn't resolve until its checkout is back. Only the original
+		// spelling can stand in for its indexed real path, and we verify it again under the pin.
+		const cwdReal = cwd === session.cwd && !existsSync(cwd) ? session.cwdKey : await realpathOrResolve(cwd);
 		const worktrees = await this.stateManager.listWorktrees(workspaceName);
 		let record: IrohRemoteWorkspaceWorktree | undefined;
-		let matchedPathLength = -1;
+		let matchedRoot = "";
 		for (const worktree of worktrees) {
 			const checkoutPath = await realpathOrResolve(worktree.path);
-			if (isPathContained(checkoutPath, cwdReal) && checkoutPath.length > matchedPathLength) {
+			if (isPathContained(checkoutPath, cwdReal) && checkoutPath.length > matchedRoot.length) {
 				record = worktree;
-				matchedPathLength = checkoutPath.length;
+				matchedRoot = checkoutPath;
 			}
 		}
 		// The worktree the session created works for it wherever the session itself lives.
-		if (record?.createdBySessionId !== sessionRef.sessionId) {
-			if (!isSamePath(await realpathOrResolve(storedCwd), cwdReal))
-				throw new Error("Local session cwd does not match its stored cwd");
-			if (!record) throw new Error("The session cwd is not inside a daemon-managed worktree");
+		if (!record) throw new Error("The session cwd is not inside a daemon-managed worktree");
+		const creator =
+			!isPathContained(matchedRoot, session.cwdKey) && (await isWorktreeCreator(record, sessionRef, cwd));
+		if (!creator) {
+			if (!isSamePath(session.cwdKey, cwdReal)) throw new Error("Local session cwd does not match its stored cwd");
+			if (predatesCheckout(record, new Date(session.createdAt)))
+				throw new Error("The session predates this checkout");
 			const bound = await this.stateManager.findWorktreeForSession(workspaceName, sessionRef.sessionId);
 			if (bound && bound.id !== record.id)
 				throw new Error("Stored session cwd does not match its managed worktree binding");
 		}
-		if (!record) throw new Error("The session cwd is not inside a daemon-managed worktree");
 		// Do not turn a store/generation-qualified local reference into an ID-only
 		// durable binding. This connection owns a checkout pin, not a conversation lease.
 		// Publish each shared pin after restoration is persisted, before releasing
@@ -1699,7 +1741,7 @@ export class WorktreeManager {
 		const key = `${workspaceName}\0${record.id}`;
 		let release: (() => void) | undefined;
 		try {
-			await this.restoreForResume(workspaceName, record.id, {
+			await this.restoreForResume(record, {
 				sessionId: sessionRef.sessionId,
 				publishLocalPin: () => {
 					this.localRuntimeReservations.set(key, (this.localRuntimeReservations.get(key) ?? 0) + 1);
@@ -1715,6 +1757,8 @@ export class WorktreeManager {
 			});
 			if (!release) throw new Error(`Worktree ${record.id} is unavailable for runtime preparation`);
 			if (!existsSync(cwd)) throw new Error("The session's managed checkout could not be restored");
+			if (!creator && !isSamePath(session.cwdKey, await realpath(cwd)))
+				throw new Error("Local session cwd does not match its stored cwd");
 			return release;
 		} catch (error) {
 			release?.();
@@ -1723,7 +1767,7 @@ export class WorktreeManager {
 	}
 
 	/**
-	 * Binding-miss fallback (#83): worktrees[].sessionIds historically only
+	 * Stored placement takes precedence over an ID-only binding. Bindings historically only
 	 * recorded ids bound at creation, so descendants (fork/new) of older hosts,
 	 * subagent sessions, and pre-fix stranded sessions can live under a
 	 * checkout without a binding. Resolve those from where the default store's
@@ -1736,21 +1780,24 @@ export class WorktreeManager {
 	private async resolveSessionWorktreeByStoredCwd(
 		workspaceName: string,
 		sessionId: string,
-		suppliedPlacement: SessionPlacement | null | undefined,
+		suppliedPlacement: SessionWorktreeLookupOptions["placement"],
 	): Promise<IrohRemoteWorkspaceWorktree | undefined> {
+		if (suppliedPlacement === "missing") return this.stateManager.findWorktreeForSession(workspaceName, sessionId);
 		let placement: SessionPlacement | undefined;
 		if (suppliedPlacement !== undefined) {
 			placement = suppliedPlacement ?? undefined;
 		} else {
 			try {
 				const location = await findStoredSessionLocation(getDefaultSessionDirPath(this.agentDir), sessionId);
-				if (location === undefined) return undefined;
+				// Only when there is no default-store session can a binding alone describe the target.
+				if (location === undefined) return this.stateManager.findWorktreeForSession(workspaceName, sessionId);
 				const state = await this.stateManager.getState();
 				const placements = await WorkspacePlacementIndex.build(
 					state.workspaces,
 					await this.stateManager.listWorktrees(),
+					this.agentDir,
 				);
-				placement = placements.placeFor(workspaceName, location.cwdKey);
+				placement = placements.placeSession(location, workspaceName);
 			} catch {
 				return undefined;
 			}
@@ -1762,7 +1809,8 @@ export class WorktreeManager {
 		// Self-heal so future lookups, session badging, and worktree busy checks
 		// hit the persisted binding. Resolution must not fail because this durable
 		// write did; the next lookup simply falls back again.
-		await this.bindSession(workspaceName, worktree.id, sessionId).catch(() => undefined);
+		if (!worktree.sessionIds.includes(sessionId))
+			await this.bindSession(workspaceName, worktree, sessionId).catch(() => undefined);
 		return worktree;
 	}
 
@@ -1790,19 +1838,25 @@ export class WorktreeManager {
 
 	async beginRuntimePreparation(
 		workspaceName: string,
-		worktreeId: string,
+		expected: IrohRemoteWorkspaceWorktree,
 		sessionId?: string,
 	): Promise<WorktreeRuntimePreparation> {
+		const worktreeId = expected.id;
 		const key = `${workspaceName}\0${worktreeId}`;
 		const token = Symbol(key);
-		if (!(await this.restoreForResume(workspaceName, worktreeId, { token, sessionId })))
+		if (expected.workspaceName !== workspaceName || !(await this.restoreForResume(expected, { token, sessionId })))
 			throw new Error(`Worktree ${worktreeId} is unavailable for runtime preparation`);
 		let settled = false;
 		return {
 			publish: <T>(publish: () => T) =>
 				this.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
 					const record = current.worktrees.find((entry) => entry.id === worktreeId);
-					if (settled || this.runtimePreparations.get(key) !== token || !record || !existsSync(record.path)) {
+					if (
+						settled ||
+						this.runtimePreparations.get(key) !== token ||
+						record?.path !== expected.path ||
+						!existsSync(record.path)
+					) {
 						throw new Error(`Worktree ${worktreeId} is unavailable for runtime publication`);
 					}
 					const result = publish();
@@ -1829,14 +1883,17 @@ export class WorktreeManager {
 	/** Phone opens and indexed cwd repairs use the default store; an ID-only control request names no store. */
 	async bindSession(
 		workspaceName: string,
-		worktreeId: string,
+		selected: IrohRemoteWorkspaceWorktree,
 		sessionId: string,
 		store: "default" | "unknown" = "default",
 	): Promise<void> {
+		const worktreeId = selected.id;
 		await this.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
 			const record = current.worktrees.find((entry) => entry.id === worktreeId);
 			if (
 				record === undefined ||
+				selected.workspaceName !== workspaceName ||
+				selected.path !== record.path ||
 				record.checkoutArchive !== undefined ||
 				record.prReviewLaunches?.some(
 					(launch) => launch.sessionGeneration === undefined && launch.sessionId !== sessionId,
@@ -1852,6 +1909,24 @@ export class WorktreeManager {
 			return { result: undefined, worktree: bound };
 		});
 		await this.flushState?.();
+	}
+
+	/** A local caller may spell the path through the worktrees link or start in its physical target. */
+	async findWorktreeForPath(path: string): Promise<IrohRemoteWorkspaceWorktree | undefined> {
+		const paths = worktreePathSpellings(this.agentDir, path);
+		let match: IrohRemoteWorkspaceWorktree | undefined;
+		let shortest = Infinity;
+		for (const worktree of await this.stateManager.listWorktrees()) {
+			// Compare the suffix, not root lengths: a nested adoption can use the other spelling.
+			const candidate = paths.find((entry) => isPathContained(worktree.path, entry));
+			if (!candidate) continue;
+			const distance = relative(worktree.path, candidate).length;
+			if (distance < shortest) {
+				match = worktree;
+				shortest = distance;
+			}
+		}
+		return match;
 	}
 
 	async findWorktree(workspaceName: string, worktreeId: string): Promise<IrohRemoteWorkspaceWorktree | undefined> {
@@ -2319,10 +2394,7 @@ export async function handleWorktreeControlRequest(
 	}
 
 	if (request.type === "worktree_resolve" || request.type === "worktree_restore") {
-		const worktrees = await hooks.stateManager.listWorktrees();
-		const match = worktrees
-			.filter((worktree) => isPathContained(worktree.path, request.path))
-			.sort((left, right) => right.path.length - left.path.length)[0];
+		const match = await hooks.manager.findWorktreeForPath(request.path);
 		const workspace = match ? findWorkspace(match.workspaceName) : undefined;
 		if (!match || !workspace) {
 			connection.send({
@@ -2379,7 +2451,7 @@ export async function handleWorktreeControlRequest(
 			});
 			return;
 		}
-		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId, "unknown");
+		await hooks.manager.bindSession(request.workspaceName, record, request.sessionId, "unknown");
 		connection.send({ type: "ok", id: request.id });
 		return;
 	}
