@@ -76,6 +76,7 @@ import {
 	Loader,
 	Markdown,
 	ProcessTerminal,
+	probeImageBytes,
 	renderStyledText,
 	Spacer,
 	sanitizeText,
@@ -217,6 +218,8 @@ import { FittedDialog } from "./components/fitted-dialog.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
+import { ImageAttachmentStrip } from "./components/image-attachment-strip.ts";
+import { collectLightboxImages, ImageLightbox } from "./components/image-lightbox.ts";
 import {
 	editorTopBorderLabelForState,
 	formatKeyText,
@@ -268,6 +271,13 @@ import { WorkStatus, WorkTabStatus } from "./components/work-status.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "./components/work-tab-strip.ts";
 import { WorkTabBar, WorkTabView } from "./components/work-tab-view.ts";
 import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
+import {
+	type DraftImageAttachment,
+	DraftImageStore,
+	type DroppedImageFile,
+	probeDraftAttachmentDimensions,
+	resolveDroppedImageFiles,
+} from "./draft-image-attachments.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
@@ -772,6 +782,11 @@ export class InteractiveMode {
 	private workOverlay: OverlayHandle | undefined;
 	private subagentOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
+	private imageLightbox: ImageLightbox | undefined;
+	private imageLightboxOverlay: OverlayHandle | undefined;
+	private dismissImageLightbox: (() => void) | undefined;
+	private readonly draftImages = new DraftImageStore();
+	private readonly imageAttachmentStrip: ImageAttachmentStrip;
 	/** Fullscreen's tabs of open work and the selected tab, above the editor. */
 	private readonly workTabStrip = new WorkTabStrip({
 		source: () => this.work,
@@ -1053,6 +1068,10 @@ export class InteractiveMode {
 		this.workTabStrip.count.onOpen = () => this.toggleSubagentPicker();
 		this.editorContainer = new WorkEditorContainer(this.workTabStrip.count);
 		this.editorContainer.addChild(this.editor as Component);
+		this.imageAttachmentStrip = new ImageAttachmentStrip({
+			getAttachments: () => this.draftImages.activeInText(this.editor.getText()),
+			isVisible: () => this.offersImageAttachments(),
+		});
 		this.planStatus = new PlanStatusComponent(this.planning(), { getTerminalRows: () => this.ui.terminal.rows });
 		this.planStatusContainer.addChild(this.planStatus);
 		this.planInspector = new PlanInspectorComponent({
@@ -1107,6 +1126,12 @@ export class InteractiveMode {
 				visible: () => !this.mainView.isTerminalSplit(),
 			},
 			{ component: this.workTabStrip, shrink: 2, minSize: 0, visible: () => this.offersWorkTabs() },
+			{
+				component: this.imageAttachmentStrip,
+				shrink: 2,
+				minSize: 0,
+				visible: () => this.imageAttachmentStrip.hasAttachments(),
+			},
 			{ component: this.editorContainer, shrink: 1, minSize: 1 },
 			{ component: this.widgetContainerBelow, shrink: 3, minSize: 0 },
 		]);
@@ -1135,7 +1160,7 @@ export class InteractiveMode {
 			transcript: this.chatContainer,
 			abovePlan: [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove],
 			compactPlan: [this.planStatusContainer, this.planDetailsContainer],
-			belowPlan: [this.editorContainer, this.widgetContainerBelow],
+			belowPlan: [this.imageAttachmentStrip, this.editorContainer, this.widgetContainerBelow],
 			fullscreenConversation: this.fullscreenConversationRoot,
 			inspector: this.planInspector,
 			footer: this.footerContainer,
@@ -1381,6 +1406,7 @@ export class InteractiveMode {
 				hint("app.message.followUp", "to queue follow-up"),
 				hint("app.message.dequeue", "to edit all queued messages"),
 				hint("app.clipboard.pasteImage", "to paste image"),
+				hint("app.images.inspect", "to inspect images"),
 				rawKeyHint("drop files", "to attach"),
 			].join("\n");
 			const compactInstructions = [
@@ -3948,6 +3974,9 @@ export class InteractiveMode {
 	}
 
 	private cleanupAllScratchDirectories(): void {
+		this.dismissImageLightbox?.();
+		this.draftImages.clear();
+		this.syncEditorAtomicMarkers();
 		this.pastedImagePaths.clear();
 		for (const directoryPath of [...this.scratchDirectories]) {
 			this.removeScratchDirectory(directoryPath);
@@ -4060,6 +4089,9 @@ export class InteractiveMode {
 			}
 		};
 
+		// Handle dropped local image paths in pasted text
+		this.defaultEditor.onPaste = (text) => this.handleEditorPaste(text);
+
 		// Handle clipboard image paste (triggered on Ctrl+V)
 		this.defaultEditor.onPasteImage = () => {
 			this.handleClipboardImagePaste();
@@ -4120,6 +4152,13 @@ export class InteractiveMode {
 				}
 				return { consume: true };
 			}
+			if (this.keybindings.matches(data, "app.images.inspect")) {
+				if (!isKeyRelease(data) && !isKeyRepeat(data)) {
+					if (this.imageLightboxOverlay?.isFocused()) this.dismissImageLightbox?.();
+					else if (!this.ui.hasOverlay() && this.activeView === this.conversationView) this.showImageLightbox();
+				}
+				return { consume: true };
+			}
 			if (!this.keybindings.matches(data, "app.debug")) return undefined;
 			if (!isKeyRelease(data) && !isKeyRepeat(data)) {
 				this.runKeyAction(() => this.handleDebugCommand());
@@ -4158,12 +4197,53 @@ export class InteractiveMode {
 		if (!target || !handleInput) return;
 		try {
 			const text = await readClipboardText();
-			if (!text || this.renderer.getFocusedComponent() !== target) return;
-			handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
-			this.ui.requestRender();
+			if (this.renderer.getFocusedComponent() !== target) return;
+			if (text) {
+				handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
+				this.ui.requestRender();
+				return;
+			}
+			if (target === this.editor) {
+				await this.handleClipboardImagePaste();
+			}
 		} catch {
 			// Clipboard paste is best-effort.
 		}
+	}
+
+	private syncEditorAtomicMarkers(): void {
+		const markers = this.draftImages.allMarkers();
+		this.defaultEditor.setAtomicMarkers(markers);
+		if (this.editor !== this.defaultEditor) {
+			this.editor.setAtomicMarkers?.(markers);
+		}
+	}
+
+	private insertImageMarkers(markers: readonly string[]): void {
+		if (markers.length === 0) return;
+		this.editor.insertTextAtCursor?.(markers.join(" "));
+	}
+
+	private handleEditorPaste(text: string): boolean {
+		if (text === "") {
+			void this.handleClipboardImagePaste();
+			return true;
+		}
+		const cwd = this.input.catalog.cwd ?? process.cwd();
+		const files = resolveDroppedImageFiles(text, cwd);
+		if (!files || files.length === 0) return false;
+		this.attachDroppedImages(files);
+		return true;
+	}
+
+	private attachDroppedImages(files: readonly DroppedImageFile[]): void {
+		const attachments = files.map((file) => this.draftImages.addFile(file));
+		this.syncEditorAtomicMarkers();
+		this.insertImageMarkers(attachments.map((attachment) => attachment.marker));
+		for (const attachment of attachments) {
+			probeDraftAttachmentDimensions(attachment, () => this.ui.requestRender());
+		}
+		this.ui.requestRender();
 	}
 
 	private async handleClipboardImagePaste(): Promise<void> {
@@ -4177,12 +4257,21 @@ export class InteractiveMode {
 			scratchDirectory = this.createScratchDirectory("volt-clipboard-");
 			const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 			const filePath = path.join(scratchDirectory, `image.${ext}`);
-			writePrivateNewFileSync(filePath, Buffer.from(image.bytes));
+			const bytes = Buffer.from(image.bytes);
+			writePrivateNewFileSync(filePath, bytes);
 
-			// Insert file path directly
-			this.editor.insertTextAtCursor?.(filePath);
-			this.ui.requestRender();
+			const probed = probeImageBytes(bytes);
+			const attachment = this.draftImages.addFile({
+				filePath,
+				label: `clipboard.${ext}`,
+				mimeType: image.mimeType,
+				sizeBytes: bytes.byteLength,
+				...(probed ? { dimensions: { widthPx: probed.widthPx, heightPx: probed.heightPx } } : {}),
+			});
+			this.syncEditorAtomicMarkers();
+			this.insertImageMarkers([attachment.marker]);
 			this.pastedImagePaths.add(filePath);
+			this.ui.requestRender();
 		} catch {
 			if (scratchDirectory) {
 				this.removeScratchDirectory(scratchDirectory);
@@ -4192,19 +4281,23 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Scan submitted prompt text for image file paths and load them as
-	 * attachments. Returns undefined for text-only models (paths stay plain
-	 * text), which the conversation's model in the `models` catalog says.
+	 * Scan submitted prompt text for draft image markers and image file paths
+	 * and load them as attachments. Returns undefined for text-only models.
 	 */
-	private async collectPromptImages(text: string): Promise<ImageContent[] | undefined> {
-		if (!mayAttachImages(text, this.pastedImagePaths)) return undefined;
+	private async collectPromptImages(
+		text: string,
+		model: RpcCatalogModel | undefined,
+		draftImages?: ReadonlyMap<string, DraftImageAttachment>,
+	): Promise<ImageContent[] | undefined> {
+		if (!mayAttachImages(text, this.pastedImagePaths, draftImages)) return undefined;
 		let result: Awaited<ReturnType<typeof collectPromptImageAttachments>>;
 		try {
 			result = await collectPromptImageAttachments(
 				text,
-				process.cwd(),
-				await this.input.model(),
+				this.input.catalog.cwd ?? process.cwd(),
+				model,
 				this.pastedImagePaths,
+				draftImages,
 			);
 		} catch {
 			return undefined;
@@ -5409,11 +5502,22 @@ export class InteractiveMode {
 			await this.input.runCommand(command);
 			return;
 		}
-		const images = await this.collectPromptImages(text);
+		const draftImages = this.draftImages.snapshotForText(text);
+		let outboundText = text;
+		let images: ImageContent[] | undefined;
+		if (draftImages.size > 0 || mayAttachImages(text, this.pastedImagePaths)) {
+			const model = await this.input.model();
+			if (draftImages.size > 0 && !model?.input.includes("image")) {
+				outboundText = this.draftImages.expandMarkersToPaths(text, draftImages);
+				this.showWarning("Current model does not support image attachments; sent image paths as text.");
+			} else {
+				images = await this.collectPromptImages(text, model, draftImages);
+			}
+		}
 		const operation = this.store.phase?.operation;
 		let delivery: Delivery;
 		try {
-			delivery = await this.input.send(text, {
+			delivery = await this.input.send(outboundText, {
 				followUp: options.followUp,
 				...(images === undefined ? {} : { images }),
 			});
@@ -6082,9 +6186,10 @@ export class InteractiveMode {
 			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
 			const found = await collectPromptImageAttachments(
 				text,
-				process.cwd(),
+				this.input.catalog.cwd ?? process.cwd(),
 				{ input: ["image"] },
 				this.pastedImagePaths,
+				this.draftImages.snapshotForText(text),
 			);
 			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
 		}
@@ -6122,6 +6227,7 @@ export class InteractiveMode {
 	}
 
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
+		this.dismissImageLightbox?.();
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			// The transcript's rows, not the view that shows, go to the main screen one at a time.
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
@@ -6341,7 +6447,13 @@ export class InteractiveMode {
 	private leaveWorkViews(): void {
 		this.closeSubagentPicker();
 		this.dismissWorkInspector?.();
+		this.dismissImageLightbox?.();
 		this.showMainTab();
+	}
+
+	/** Whether the draft image attachment strip can show: only while the normal editor is mounted. */
+	private offersImageAttachments(): boolean {
+		return this.editorContainer.children[0] === this.editor;
 	}
 
 	/** The work of the pill `workId` as it shows it. */
@@ -6553,6 +6665,58 @@ export class InteractiveMode {
 		this.workInspector = inspector;
 		this.workOverlay = overlay;
 		this.dismissWorkInspector = close;
+	}
+
+	/** Open the high-quality image lightbox over the conversation, or focus it when open. */
+	private showImageLightbox(): void {
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		if (this.imageLightboxOverlay) {
+			this.imageLightboxOverlay.focus();
+			return;
+		}
+		const items = collectLightboxImages(
+			this.store.transcript(),
+			this.draftImages.activeInText(this.editor.getText()),
+		);
+		if (items.length === 0) {
+			this.showStatus("No images in this conversation or draft to inspect");
+			return;
+		}
+		let closed = false;
+		let overlay: OverlayHandle | undefined;
+		const lightbox = new ImageLightbox({
+			items,
+			getMaxHeight: () => Math.max(6, Math.floor(this.ui.terminal.rows * 0.92) - 2),
+			requestRender: () => this.ui.requestRender(),
+			onClose: () => close(),
+		});
+		const close = () => {
+			if (closed) return;
+			closed = true;
+			lightbox.dispose();
+			overlay?.hide();
+			if (this.imageLightbox === lightbox) {
+				this.imageLightbox = undefined;
+				this.imageLightboxOverlay = undefined;
+				this.dismissImageLightbox = undefined;
+			}
+			this.ui.requestRender();
+		};
+		try {
+			overlay = this.ui.showOverlay(lightbox, {
+				width: "92%",
+				maxHeight: "92%",
+				anchor: "center",
+				margin: 1,
+				fitContentWidth: true,
+			});
+		} catch (error) {
+			lightbox.dispose();
+			throw error;
+		}
+		this.imageLightbox = lightbox;
+		this.imageLightboxOverlay = overlay;
+		this.dismissImageLightbox = close;
 	}
 
 	/** `/remote`: the daemon's control center, for the conversation the TUI shows. */
@@ -8633,6 +8797,7 @@ export class InteractiveMode {
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
+		const inspectImages = this.getAppKeyDisplay("app.images.inspect");
 		const pickSubagent = this.getAppKeyDisplay("app.work.subagents");
 		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
@@ -8711,6 +8876,7 @@ export class InteractiveMode {
 					{ key: followUp, action: "Queue follow-up message" },
 					{ key: dequeue, action: "Restore queued messages" },
 					{ key: pasteImage, action: "Paste image from clipboard" },
+					{ key: inspectImages, action: "Inspect images in high quality" },
 					{ key: `${openWork} / /work`, action: "Inspect work without interrupting it" },
 					{ key: cancelWorkTab, action: "In a work tab: cancel its work, after confirmation" },
 					{ key: showWorkTabDetail, action: "In a work tab: show its details in the work inspector" },
