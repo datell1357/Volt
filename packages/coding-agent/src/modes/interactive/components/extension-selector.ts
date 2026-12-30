@@ -3,12 +3,27 @@
  * Displays a list of string options with keyboard navigation.
  */
 
-import { Container, getKeybindings, Spacer, Text, type TUI } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	Container,
+	createRenderFrame,
+	getKeybindings,
+	type InlineButton,
+	type MouseWheelEvent,
+	type RenderFrame,
+	Spacer,
+	Text,
+	type TUI,
+	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
+} from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
+import { stripAnsi } from "../../../utils/ansi.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
-import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
+import { keyPillButton, pillHoverStyle, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
 
 export interface ExtensionSelectorOptions {
 	tui?: TUI;
@@ -29,7 +44,9 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 	onInput?: () => void;
 	private options: string[];
 	private selectedIndex = 0;
+	private scrollTop = 0;
 	private maxVisible: number;
+	private tui: TUI | undefined;
 	private listContainer: Container;
 	private onSelectCallback: (option: string) => void;
 	private onCancelCallback: () => void;
@@ -52,6 +69,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		this.options = options;
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
+		this.tui = opts?.tui;
 		this.onToggleToolsExpanded = opts?.onToggleToolsExpanded;
 		this.acceptsInputAt = opts?.typingGuard === undefined ? undefined : Date.now() + opts.typingGuard.ignoreInputMs;
 		this.baseTitle = title;
@@ -84,21 +102,53 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		this.listContainer = new Container();
 		this.addChild(this.listContainer);
 		this.addChild(new Spacer(1));
-		this.addChild(
-			new Text(
-				rawKeyHint("↑↓", "navigate") +
-					"  " +
-					keyHint("tui.select.confirm", "select") +
-					"  " +
-					keyHint("tui.select.cancel", "cancel"),
-				1,
-				0,
-			),
-		);
+		this.addChild({
+			invalidate() {},
+			render: (width: number): RenderFrame => this.renderHints(width),
+		});
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 
 		this.updateList();
+	}
+
+	private renderHints(width: number): RenderFrame {
+		const maxInner = Math.max(0, width - 2);
+		const parts: Array<{ text: string; onPress?: () => void }> = [
+			{ text: rawKeyHint("↑↓", "navigate") },
+			{
+				text: keyPillButton(primaryKeyText("tui.select.confirm"), "select"),
+				onPress: () => {
+					this.onInput?.();
+					const selected = this.options[this.selectedIndex];
+					if (selected) this.onSelectCallback(selected);
+				},
+			},
+			{
+				text: keyPillButton(primaryKeyText("tui.select.cancel"), "cancel"),
+				onPress: () => {
+					this.onInput?.();
+					this.onCancelCallback();
+				},
+			},
+		];
+		const sep = "  ";
+		const buttons: InlineButton[] = [];
+		let x = 1;
+		const maxEnd = 1 + maxInner;
+		for (const [index, part] of parts.entries()) {
+			if (index > 0) x += sep.length;
+			if (x >= maxEnd) break;
+			const partWidth = visibleWidth(part.text);
+			const spanWidth = Math.min(partWidth, maxEnd - x);
+			if (part.onPress && spanWidth > 0) {
+				buttons.push({ x, y: 0, width: spanWidth, hoverStyle: pillHoverStyle, onPress: part.onPress });
+			}
+			x += partWidth;
+		}
+		const line = ` ${truncateToWidth(parts.map((part) => part.text).join(sep), maxInner, "")}`;
+		const frame = createRenderFrame([line]);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	showEntries(count: number): void {
@@ -111,24 +161,93 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		this.listContainer.clear();
 
 		const total = this.options.length;
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), total - this.maxVisible),
-		);
+		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
+		const maxStart = Math.max(0, total - this.maxVisible);
+		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
+		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
+		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
+			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
+		}
+		const startIndex = this.scrollTop;
 		const endIndex = Math.min(startIndex + this.maxVisible, total);
 
+		const hoverSelects = this.tui !== undefined;
 		for (let i = startIndex; i < endIndex; i++) {
+			const option = this.options[i]!;
 			const isSelected = i === this.selectedIndex;
 			const text = isSelected
-				? theme.fg("accent", "→ ") + theme.fg("accent", this.options[i])
-				: `  ${theme.fg("text", this.options[i])}`;
-			this.listContainer.addChild(new Text(text, 1, 0));
+				? theme.fg("accent", "→ ") + theme.fg("accent", option)
+				: `  ${theme.fg("text", option)}`;
+			const rowText = new Text(text, 1, 0);
+			const rowComponent: Component = {
+				invalidate: () => rowText.invalidate(),
+				render: (width: number): RenderFrame => {
+					const rawFrame = rowText.render(width);
+					const frame = isSelected
+						? createRenderFrame(
+								rawFrame.lines.map((rowLine) => theme.bg("selectedBg", rowLine)),
+								rawFrame.images,
+							)
+						: rawFrame;
+					const buttons: InlineButton[] = [];
+					const onPress = () => {
+						this.onInput?.();
+						const currentIndex = this.options.indexOf(option);
+						if (currentIndex === -1) return;
+						this.selectedIndex = currentIndex;
+						this.updateList();
+						this.onSelectCallback(option);
+					};
+					const onHover = hoverSelects
+						? () => {
+								const currentIndex = this.options.indexOf(option);
+								if (currentIndex === -1 || this.selectedIndex === currentIndex) return;
+								this.selectedIndex = currentIndex;
+								this.updateList();
+								this.tui?.requestRender();
+							}
+						: undefined;
+					for (let y = 0; y < frame.lines.length; y++) {
+						if (hoverSelects) {
+							if (width > 0) buttons.push({ x: 0, y, width, onPress, onHover });
+						} else {
+							const endX = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
+							if (endX > 1) {
+								buttons.push({
+									x: 1,
+									y,
+									width: endX - 1,
+									...(y === 0 ? { hoverInset: { left: 2, right: 0 } } : {}),
+									onPress,
+								});
+							}
+						}
+					}
+					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+				},
+			};
+			this.listContainer.addChild(rowComponent);
 		}
 
 		// Show a position indicator when the list is scrolled/windowed.
 		if (startIndex > 0 || endIndex < total) {
 			this.listContainer.addChild(new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${total})`), 1, 0));
 		}
+	}
+
+	override handleWheel(event: MouseWheelEvent): boolean {
+		if (this.options.length <= this.maxVisible) return false;
+		const maxStart = this.options.length - this.maxVisible;
+		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
+		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+			this.updateList();
+			this.tui?.requestRender();
+		}
+		return true;
 	}
 
 	handleInput(keyData: string): void {

@@ -94,6 +94,7 @@ export {
 	getInlineButtons,
 	type InlineButton,
 	inlineButtonAt,
+	inlineButtonsEqual,
 	type PlacedInlineButton,
 	withInlineButtons,
 } from "./inline-buttons.ts";
@@ -243,6 +244,7 @@ export {
 	isFocusable,
 	isViewportTUI,
 	type MouseEvent,
+	type MouseWheelEvent,
 	type OverlayAnchor,
 	type OverlayHandle,
 	type OverlayMargin,

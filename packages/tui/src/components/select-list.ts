@@ -1,6 +1,7 @@
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
-import type { Component } from "../tui.ts";
+import type { Component, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
@@ -19,6 +20,7 @@ export interface SelectItem {
 export interface SelectListTheme {
 	selectedPrefix: (text: string) => string;
 	selectedText: (text: string) => string;
+	selectedRow?: (text: string) => string;
 	description: (text: string) => string;
 	scrollInfo: (text: string) => string;
 	noMatch: (text: string) => string;
@@ -36,12 +38,14 @@ export interface SelectListLayoutOptions {
 	minPrimaryColumnWidth?: number;
 	maxPrimaryColumnWidth?: number;
 	truncatePrimary?: (context: SelectListTruncatePrimaryContext) => string;
+	requestRender?: () => void;
 }
 
 export class SelectList implements Component {
 	private items: SelectItem[] = [];
 	private filteredItems: SelectItem[] = [];
 	private selectedIndex: number = 0;
+	private scrollTop: number = 0;
 	private maxVisible: number = 5;
 	private theme: SelectListTheme;
 	private layout: SelectListLayoutOptions;
@@ -49,6 +53,7 @@ export class SelectList implements Component {
 	public onSelect?: (item: SelectItem) => void;
 	public onCancel?: () => void;
 	public onSelectionChange?: (item: SelectItem) => void;
+	public requestRender: (() => void) | undefined;
 
 	constructor(items: SelectItem[], maxVisible: number, theme: SelectListTheme, layout: SelectListLayoutOptions = {}) {
 		this.items = items;
@@ -56,16 +61,26 @@ export class SelectList implements Component {
 		this.maxVisible = maxVisible;
 		this.theme = theme;
 		this.layout = layout;
+		this.requestRender = layout.requestRender;
 	}
 
 	setFilter(filter: string): void {
 		this.filteredItems = this.items.filter((item) => item.value.toLowerCase().startsWith(filter.toLowerCase()));
 		// Reset selection when filter changes
 		this.selectedIndex = 0;
+		this.scrollTop = 0;
 	}
 
 	setSelectedIndex(index: number): void {
 		this.selectedIndex = Math.max(0, Math.min(index, this.filteredItems.length - 1));
+	}
+
+	getScrollTop(): number {
+		return this.scrollTop;
+	}
+
+	setScrollTop(offset: number): void {
+		this.scrollTop = Math.max(0, Math.floor(offset));
 	}
 
 	invalidate(): void {
@@ -83,21 +98,59 @@ export class SelectList implements Component {
 
 		const primaryColumnWidth = this.getPrimaryColumnWidth();
 
-		// Calculate visible range with scrolling
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredItems.length - this.maxVisible),
-		);
+		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
+		const maxStart = Math.max(0, this.filteredItems.length - this.maxVisible);
+		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
+		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
+		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
+			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
+		}
+		const startIndex = this.scrollTop;
 		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredItems.length);
 
 		// Render visible items
+		const buttons: InlineButton[] = [];
+		const hoverSelects = this.requestRender !== undefined;
 		for (let i = startIndex; i < endIndex; i++) {
 			const item = this.filteredItems[i];
 			if (!item) continue;
 
 			const isSelected = i === this.selectedIndex;
 			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
-			lines.push(this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth));
+			const rowY = lines.length;
+			const rendered = this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth);
+			if (isSelected && this.theme.selectedRow) {
+				const padded = rendered + " ".repeat(Math.max(0, width - visibleWidth(rendered)));
+				lines.push(this.theme.selectedRow(padded));
+			} else {
+				lines.push(rendered);
+			}
+			const rowWidth = hoverSelects ? width : Math.min(width, visibleWidth(rendered));
+			if (rowWidth > 0) {
+				buttons.push({
+					x: 0,
+					y: rowY,
+					width: rowWidth,
+					...(hoverSelects
+						? {
+								onHover: () => {
+									const currentIndex = this.filteredItems.indexOf(item);
+									if (currentIndex === -1 || this.selectedIndex === currentIndex) return;
+									this.selectedIndex = currentIndex;
+									this.notifySelectionChange();
+									this.requestRender?.();
+								},
+							}
+						: { hoverInset: { left: 2, right: 0 } }),
+					onPress: () => {
+						const currentIndex = this.filteredItems.indexOf(item);
+						if (currentIndex === -1) return;
+						this.selectedIndex = currentIndex;
+						this.notifySelectionChange();
+						this.onSelect?.(item);
+					},
+				});
+			}
 		}
 
 		// Add scroll indicators if needed
@@ -107,7 +160,8 @@ export class SelectList implements Component {
 			lines.push(this.theme.scrollInfo(truncateToWidth(scrollText, width - 2, "")));
 		}
 
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	handleInput(keyData: string): void {
@@ -135,6 +189,24 @@ export class SelectList implements Component {
 				this.onCancel();
 			}
 		}
+	}
+
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.filteredItems.length <= this.maxVisible) return false;
+		const maxStart = this.filteredItems.length - this.maxVisible;
+		const prev = clamp(this.scrollTop, 0, maxStart);
+		const next = clamp(prev + event.direction, 0, maxStart);
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			const nextSelected = clamp(this.selectedIndex + delta, next, next + this.maxVisible - 1);
+			if (nextSelected !== this.selectedIndex) {
+				this.selectedIndex = nextSelected;
+				this.notifySelectionChange();
+			}
+			this.requestRender?.();
+		}
+		return true;
 	}
 
 	private renderItem(

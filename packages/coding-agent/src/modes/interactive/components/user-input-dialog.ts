@@ -6,7 +6,9 @@ import {
 	decodePrintableKey,
 	Editor,
 	type Focusable,
+	type InlineButton,
 	type Keybinding,
+	type MouseWheelEvent,
 	mapRenderFrameLines,
 	prefixRenderFrame,
 	type RenderFrame,
@@ -14,9 +16,11 @@ import {
 	type TUI,
 	truncateToWidth,
 	visibleWidth,
+	withInlineButtons,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
+import { formatBracketButton, formatButtonHover, formatKeyBracketButton } from "../../../core/theme/buttons.ts";
 import type { Theme } from "../../../core/theme/theme.ts";
 import type { UserInputRequest, UserInputResponse } from "../../../core/user-input.ts";
 import { formatKeyText } from "./keybinding-hints.ts";
@@ -46,6 +50,7 @@ export class UserInputDialog implements Component, Focusable {
 	private scrollOffset = 0;
 	private followSelection = true;
 	private bodyHeight = 10;
+	private canScrollBody = false;
 	private _focused = false;
 
 	get focused(): boolean {
@@ -149,6 +154,52 @@ export class UserInputDialog implements Component, Focusable {
 		this.scrollOffset = 0;
 	}
 
+	private goBack(): void {
+		if (this.completed) return;
+		this.error = "";
+		this.followSelection = true;
+		if (this.editing) this.editing = undefined;
+		else if (this.review) {
+			this.review = false;
+			this.questionIndex = Math.min(this.reviewIndex, this.drafts.length - 1);
+		} else this.questionIndex = Math.max(0, this.questionIndex - 1);
+		this.scrollOffset = 0;
+		this.focused = this._focused;
+	}
+
+	private scrollPage(direction: -1 | 1): void {
+		if (this.completed) return;
+		this.followSelection = false;
+		this.scrollOffset += direction * Math.max(1, this.bodyHeight - 2);
+	}
+
+	private submitOrConfirm(): void {
+		if (this.completed || this.editing) return;
+		this.error = "";
+		this.followSelection = true;
+		if (this.review) {
+			if (this.reviewIndex === this.drafts.length) this.finish("answered");
+			else {
+				this.questionIndex = this.reviewIndex;
+				this.review = false;
+				this.scrollOffset = 0;
+			}
+		} else if (this.draft.selected === this.request.questions[this.questionIndex].options.length) {
+			this.editing = "custom";
+		} else {
+			this.commit();
+		}
+		this.focused = this._focused;
+	}
+
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.completed || !this.canScrollBody) return false;
+		this.followSelection = false;
+		this.scrollOffset = Math.max(0, this.scrollOffset + event.direction * 3);
+		this.tui.requestRender();
+		return true;
+	}
+
 	handleInput(data: string): void {
 		if (this.completed) return;
 		const kb = this.keybindings;
@@ -171,12 +222,7 @@ export class UserInputDialog implements Component, Focusable {
 		} else if (kb.matches(data, "tui.select.cancel")) {
 			this.finish("cancelled");
 		} else if (kb.matches(data, "app.questions.back")) {
-			if (this.editing) this.editing = undefined;
-			else if (this.review) {
-				this.review = false;
-				this.questionIndex = Math.min(this.reviewIndex, this.drafts.length - 1);
-			} else this.questionIndex = Math.max(0, this.questionIndex - 1);
-			this.scrollOffset = 0;
+			this.goBack();
 		} else if (this.activeEditor) {
 			const editor = this.activeEditor;
 			if (kb.matches(data, "tui.input.submit") && !kb.matches(data, "tui.input.newLine")) {
@@ -199,31 +245,21 @@ export class UserInputDialog implements Component, Focusable {
 			kb.matches(data, "tui.select.pageUp") ||
 			kb.matches(data, "tui.select.pageDown")
 		) {
-			this.followSelection = false;
 			const up = kb.matches(data, "app.questions.pageUp") || kb.matches(data, "tui.select.pageUp");
-			this.scrollOffset += (up ? -1 : 1) * Math.max(1, this.bodyHeight - 2);
+			this.scrollPage(up ? -1 : 1);
 		} else if (this.review) {
 			if (kb.matches(data, "tui.select.up")) this.reviewIndex = Math.max(0, this.reviewIndex - 1);
 			else if (kb.matches(data, "tui.select.down"))
 				this.reviewIndex = Math.min(this.drafts.length, this.reviewIndex + 1);
-			else if (kb.matches(data, "tui.select.confirm")) {
-				if (this.reviewIndex === this.drafts.length) this.finish("answered");
-				else {
-					this.questionIndex = this.reviewIndex;
-					this.review = false;
-					this.scrollOffset = 0;
-				}
-			}
+			else if (kb.matches(data, "tui.select.confirm")) this.submitOrConfirm();
 		} else {
 			const optionCount = this.request.questions[this.questionIndex].options.length;
 			if (kb.matches(data, "tui.select.up")) this.draft.selected = Math.max(0, this.draft.selected - 1);
 			else if (kb.matches(data, "tui.select.down"))
 				this.draft.selected = Math.min(optionCount, this.draft.selected + 1);
 			else if (kb.matches(data, "app.questions.notes") && this.draft.selected < optionCount) this.editing = "notes";
-			else if (kb.matches(data, "tui.select.confirm")) {
-				if (this.draft.selected === optionCount) this.editing = "custom";
-				else this.commit();
-			} else if (decodePrintableKey(data) !== undefined || /^[^\x00-\x1f\x7f]/u.test(data)) {
+			else if (kb.matches(data, "tui.select.confirm")) this.submitOrConfirm();
+			else if (decodePrintableKey(data) !== undefined || /^[^\x00-\x1f\x7f]/u.test(data)) {
 				this.draft.selected = optionCount;
 				this.editing = "custom";
 				this.draft.custom.handleInput(data);
@@ -267,13 +303,21 @@ export class UserInputDialog implements Component, Focusable {
 			"",
 		]);
 		const lines: string[] = [];
+		const bodyButtons: InlineButton[] = [];
+		const renderedQuestionIndex = this.questionIndex;
 		let anchor = 0;
 		const addText = (text: string, prefix = "  ") => {
 			for (const [index, line] of wrapTextWithAnsi(text, contentWidth).entries()) {
 				lines.push((index === 0 ? prefix : "  ") + line);
 			}
 		};
-		const addChoice = (label: string, description: string, selected: boolean) => {
+		const addChoice = (
+			label: string,
+			description: string,
+			selected: boolean,
+			onPress?: () => void,
+			onHover?: () => void,
+		) => {
 			if (selected) anchor = lines.length;
 			const start = lines.length;
 			addText(theme.fg(selected ? "accent" : "text", selected ? theme.bold(label) : label), selected ? "› " : "  ");
@@ -286,6 +330,17 @@ export class UserInputDialog implements Component, Focusable {
 					);
 				}
 			}
+			if (onPress && panelWidth > 0) {
+				for (let i = start; i < lines.length; i++) {
+					bodyButtons.push({
+						x: 0,
+						y: i,
+						width: panelWidth,
+						onPress,
+						...(onHover === undefined ? {} : { onHover }),
+					});
+				}
+			}
 			lines.push("");
 		};
 		if (this.review) {
@@ -296,9 +351,41 @@ export class UserInputDialog implements Component, Focusable {
 					`${index + 1}. ${item.header}`,
 					this.drafts[index].answer!.join("\n"),
 					index === this.reviewIndex,
+					() => {
+						if (this.completed || !this.review) return;
+						this.error = "";
+						this.reviewIndex = index;
+						this.questionIndex = index;
+						this.review = false;
+						this.scrollOffset = 0;
+						this.followSelection = true;
+						this.focused = this._focused;
+						this.tui.requestRender();
+					},
+					() => {
+						if (this.completed || !this.review || this.reviewIndex === index) return;
+						this.reviewIndex = index;
+						this.followSelection = false;
+						this.tui.requestRender();
+					},
 				);
 			});
-			addChoice("Submit answers", "", this.reviewIndex === this.drafts.length);
+			addChoice(
+				"Submit answers",
+				"",
+				this.reviewIndex === this.drafts.length,
+				() => {
+					if (this.completed || !this.review) return;
+					this.reviewIndex = this.drafts.length;
+					this.finish("answered");
+				},
+				() => {
+					if (this.completed || !this.review || this.reviewIndex === this.drafts.length) return;
+					this.reviewIndex = this.drafts.length;
+					this.followSelection = false;
+					this.tui.requestRender();
+				},
+			);
 		} else {
 			addText(theme.bold(theme.fg("text", question.question)));
 			lines.push("");
@@ -311,17 +398,73 @@ export class UserInputDialog implements Component, Focusable {
 						`${option.label}${hasNotes ? " · notes saved" : ""}`,
 						option.description,
 						index === this.draft.selected,
+						() => {
+							if (
+								this.completed ||
+								this.review ||
+								this.editing ||
+								this.questionIndex !== renderedQuestionIndex
+							) {
+								return;
+							}
+							this.error = "";
+							this.draft.selected = index;
+							this.commit();
+							this.followSelection = true;
+							this.focused = this._focused;
+							this.tui.requestRender();
+						},
+						() => {
+							if (
+								this.completed ||
+								this.review ||
+								this.editing ||
+								this.questionIndex !== renderedQuestionIndex ||
+								this.draft.selected === index
+							) {
+								return;
+							}
+							this.draft.selected = index;
+							this.followSelection = false;
+							this.tui.requestRender();
+						},
 					);
 				});
 				addChoice(
 					`Write your own answer · ${this.draft.custom.getText() ? "Draft saved" : "start typing"}`,
 					"",
 					this.draft.selected === question.options.length,
+					() => {
+						if (this.completed || this.review || this.editing || this.questionIndex !== renderedQuestionIndex) {
+							return;
+						}
+						this.error = "";
+						this.draft.selected = question.options.length;
+						this.editing = "custom";
+						this.followSelection = true;
+						this.focused = this._focused;
+						this.tui.requestRender();
+					},
+					() => {
+						if (
+							this.completed ||
+							this.review ||
+							this.editing ||
+							this.questionIndex !== renderedQuestionIndex ||
+							this.draft.selected === question.options.length
+						) {
+							return;
+						}
+						this.draft.selected = question.options.length;
+						this.followSelection = false;
+						this.tui.requestRender();
+					},
 				);
 			}
 		}
 		if (lines.at(-1) === "") lines.pop();
-		let body = createRenderFrame(lines);
+		const rawBody = createRenderFrame(lines);
+		let body = bodyButtons.length > 0 ? withInlineButtons(rawBody, bodyButtons) : rawBody;
 		const editor = this.activeEditor;
 		if (editor) {
 			const editorFrame = prefixRenderFrame(editor.render(Math.max(3, panelWidth - 2)), " ");
@@ -333,29 +476,136 @@ export class UserInputDialog implements Component, Focusable {
 				);
 			body = concatRenderFrames([body, editorFrame]);
 		}
-		const primaryHints = editor
+		type FooterHint = { text: string; onPress?: () => void };
+		const primaryHints: FooterHint[] = editor
 			? [
-					this.hint("tui.input.submit", "continue"),
-					this.hint("tui.input.newLine", "newline"),
-					this.hint("app.questions.back", "choices"),
+					{
+						text: this.hint("tui.input.submit", "continue"),
+						onPress: () => {
+							if (this.completed || !this.activeEditor) return;
+							this.error = "";
+							this.commit();
+							this.focused = this._focused;
+							this.tui.requestRender();
+						},
+					},
+					{ text: this.hint("tui.input.newLine", "newline") },
+					{
+						text: this.hint("app.questions.back", "choices"),
+						onPress: () => {
+							if (this.completed) return;
+							this.goBack();
+							this.tui.requestRender();
+						},
+					},
 				]
 			: [
-					`${this.hint("tui.select.up", "").trim()}/${this.hint("tui.select.down", "move")}`,
-					this.hint("tui.select.confirm", this.review ? "confirm" : "choose"),
-					!this.review ? this.hint("app.questions.notes", "notes") : "",
-					this.hint("app.questions.back", "back"),
+					{ text: `${this.hint("tui.select.up", "").trim()}/${this.hint("tui.select.down", "move")}` },
+					{
+						text: this.hint("tui.select.confirm", this.review ? "confirm" : "choose"),
+						onPress: () => {
+							if (this.completed || this.editing) return;
+							this.submitOrConfirm();
+							this.tui.requestRender();
+						},
+					},
+					...(!this.review
+						? [
+								{
+									text: this.hint("app.questions.notes", "notes"),
+									onPress: () => {
+										if (
+											this.completed ||
+											this.review ||
+											this.editing ||
+											this.questionIndex !== renderedQuestionIndex ||
+											this.draft.selected >= this.request.questions[this.questionIndex].options.length
+										) {
+											return;
+										}
+										this.error = "";
+										this.editing = "notes";
+										this.followSelection = true;
+										this.focused = this._focused;
+										this.tui.requestRender();
+									},
+								},
+							]
+						: []),
+					{
+						text: this.hint("app.questions.back", "back"),
+						onPress: () => {
+							if (this.completed) return;
+							this.goBack();
+							this.tui.requestRender();
+						},
+					},
 				];
-		const secondaryHints = [this.hint("app.questions.skip", "skip all"), this.hint("tui.select.cancel", "cancel")];
-		const footerLines = [
-			"",
-			...wrapTextWithAnsi(primaryHints.filter(Boolean).join(" · "), Math.max(1, panelWidth - 2)),
-			...wrapTextWithAnsi(secondaryHints.filter(Boolean).join(" · "), Math.max(1, panelWidth - 2)),
+		const secondaryHints: FooterHint[] = [
+			{
+				text: this.hint("app.questions.skip", "skip all"),
+				onPress: () => this.finish("skipped"),
+			},
+			{
+				text: this.hint("tui.select.cancel", "cancel"),
+				onPress: () => this.finish("cancelled"),
+			},
 		];
-		if (this.error) footerLines.unshift(theme.fg("warning", truncateToWidth(this.error, panelWidth - 2)));
-		const footer = createRenderFrame(footerLines.map((line) => ` ${theme.fg("muted", line)}`));
+		const footerMaxWidth = Math.max(1, panelWidth - 2);
+		const footerLines: string[] = [""];
+		const footerButtons: InlineButton[] = [];
+		const hoverFill = (text: string) => formatButtonHover(theme, text);
+		const formatHint = (entry: FooterHint): string => {
+			if (!entry.onPress) return theme.fg("muted", entry.text);
+			const space = entry.text.indexOf(" ");
+			if (space <= 0) return formatBracketButton(theme, entry.text);
+			return formatKeyBracketButton(theme, entry.text.slice(0, space), entry.text.slice(space + 1));
+		};
+		if (this.error) footerLines.unshift(theme.fg("warning", truncateToWidth(this.error, footerMaxWidth)));
+		const appendHintRow = (hints: readonly FooterHint[]) => {
+			const visible = hints.filter((entry) => entry.text.length > 0);
+			if (visible.length === 0) return;
+			let line = "";
+			let lineWidth = 0;
+			let prevClickable = false;
+			for (const entry of visible) {
+				const clickable = entry.onPress !== undefined;
+				const rendered = formatHint(entry);
+				const entryWidth = visibleWidth(rendered);
+				const sep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("muted", " · ");
+				const sepWidth = visibleWidth(sep);
+				if (lineWidth > 0 && lineWidth + sepWidth + entryWidth > footerMaxWidth) {
+					footerLines.push(line);
+					line = "";
+					lineWidth = 0;
+				}
+				const nextSep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("muted", " · ");
+				const nextSepWidth = visibleWidth(nextSep);
+				const startX = lineWidth + nextSepWidth;
+				line += nextSep + rendered;
+				lineWidth = startX + entryWidth;
+				const spanWidth = Math.min(entryWidth, footerMaxWidth - startX);
+				if (entry.onPress && spanWidth > 0) {
+					footerButtons.push({
+						x: 1 + startX,
+						y: footerLines.length,
+						width: spanWidth,
+						hoverStyle: hoverFill,
+						onPress: entry.onPress,
+					});
+				}
+				prevClickable = clickable;
+			}
+			if (line.length > 0) footerLines.push(line);
+		};
+		appendHintRow(primaryHints);
+		appendHintRow(secondaryHints);
+		const rawFooter = createRenderFrame(footerLines.map((line) => (line.length > 0 ? ` ${line}` : "")));
+		const footer = footerButtons.length > 0 ? withInlineButtons(rawFooter, footerButtons) : rawFooter;
 		// Leave room for the host status/footer and a small amount of conversation.
 		this.bodyHeight = Math.max(3, this.tui.terminal.rows - 6 - header.lines.length - footer.lines.length);
-		if (body.lines.length > this.bodyHeight) {
+		this.canScrollBody = body.lines.length > this.bodyHeight;
+		if (this.canScrollBody) {
 			const visibleHeight = Math.max(1, this.bodyHeight - 2);
 			if (this.followSelection || editor) {
 				if (anchor < this.scrollOffset) this.scrollOffset = anchor;
@@ -363,25 +613,44 @@ export class UserInputDialog implements Component, Focusable {
 			}
 			this.scrollOffset = Math.max(0, Math.min(body.lines.length - visibleHeight, this.scrollOffset));
 			const end = this.scrollOffset + visibleHeight;
-			body = concatRenderFrames([
-				createRenderFrame([
-					theme.fg(
-						"muted",
-						this.scrollOffset
-							? ` ↑ ${this.scrollOffset} more · ${this.hint("app.questions.pageUp", "scroll")}`
-							: "",
-					),
-				]),
-				sliceRenderFrame(body, this.scrollOffset, end),
-				createRenderFrame([
-					theme.fg(
-						"muted",
-						end < body.lines.length
-							? ` ↓ ${body.lines.length - end} more · ${this.hint("app.questions.pageDown", "scroll")}`
-							: "",
-					),
-				]),
-			]);
+			const upText = this.scrollOffset
+				? ` ↑ ${this.scrollOffset} more · ${this.hint("app.questions.pageUp", "scroll")}`
+				: "";
+			const upFrame = createRenderFrame([theme.fg("muted", upText)]);
+			const upBar =
+				upText.length > 0
+					? withInlineButtons(upFrame, [
+							{
+								x: 0,
+								y: 0,
+								width: Math.min(panelWidth, visibleWidth(upText)),
+								onPress: () => {
+									this.scrollPage(-1);
+									this.tui.requestRender();
+								},
+							},
+						])
+					: upFrame;
+			const downText =
+				end < body.lines.length
+					? ` ↓ ${body.lines.length - end} more · ${this.hint("app.questions.pageDown", "scroll")}`
+					: "";
+			const downFrame = createRenderFrame([theme.fg("muted", downText)]);
+			const downBar =
+				downText.length > 0
+					? withInlineButtons(downFrame, [
+							{
+								x: 0,
+								y: 0,
+								width: Math.min(panelWidth, visibleWidth(downText)),
+								onPress: () => {
+									this.scrollPage(1);
+									this.tui.requestRender();
+								},
+							},
+						])
+					: downFrame;
+			body = concatRenderFrames([upBar, sliceRenderFrame(body, this.scrollOffset, end), downBar]);
 		}
 		this.followSelection = false;
 		return mapRenderFrameLines(concatRenderFrames([header, body, footer]), (line) =>
