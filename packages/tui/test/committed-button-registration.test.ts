@@ -17,7 +17,9 @@ import {
 	VirtualList,
 	VStack,
 	withInlineButtons,
+	withTerminalContext,
 } from "../src/index.ts";
+import { stripTerminalSequences } from "../src/utils.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 function sgr(button: number, x: number, y: number, end: "M" | "m" = "M"): string {
@@ -359,7 +361,7 @@ describe("immutable frame button registration", () => {
 		let restarted = false;
 		terminal.write = (data: string) => {
 			realWrite(data);
-			if (!restarted && data.includes("restarting")) {
+			if (!restarted && stripTerminalSequences(data).includes("restarting")) {
 				restarted = true;
 				tui.stop({ preserveScreen: true });
 				tui.start();
@@ -368,6 +370,7 @@ describe("immutable frame button registration", () => {
 		label = "restarting";
 		tui.renderNow();
 		terminal.write = realWrite;
+		assert.equal(restarted, true);
 		assert.equal(tui.buttonAt(1, 0), undefined);
 	});
 
@@ -380,7 +383,7 @@ describe("immutable frame button registration", () => {
 		const childButton: Component = {
 			invalidate() {},
 			render() {
-				return withInlineButtons(createRenderFrame(["[child] rest"]), [
+				return withInlineButtons(createRenderFrame(["[child]"]), [
 					{ x: 0, y: 0, width: 7, onPress: () => events.push("child-button") },
 				]);
 			},
@@ -411,7 +414,14 @@ describe("immutable frame button registration", () => {
 		const card = new VStack(
 			[
 				{ component: new Text("card header", 0, 0), basis: 1 },
-				{ component: childButton, basis: 1 },
+				// The exposed part of the card must not be inside the child's imperative handler.
+				{
+					component: new HStack([
+						{ component: childButton, basis: 7 },
+						{ component: new Text(" rest", 0, 0), basis: 0, grow: 1 },
+					]),
+					basis: 1,
+				},
 				{ component: imperativeChild, basis: 1 },
 			],
 			{
@@ -421,18 +431,23 @@ describe("immutable frame button registration", () => {
 						y,
 						width,
 						onPress: () => events.push(`card:${y}`),
+						onHover: () => events.push(`hover:${y}`),
 					})),
 			},
 		);
 
 		tui.setLayoutRoot(card);
-		tui.start();
+		withTerminalContext({ TERM: "foot" }, () => tui.start());
 		t.after(() => tui.stop({ preserveScreen: true }));
 		await terminal.waitForRender();
 
 		// Deepest eligible button wins on [child], while uncovered cells on the same row hit the parent card button.
 		assert.equal(tui.buttonAt(2, 1)?.end, 7);
 		assert.equal(tui.buttonAt(9, 1)?.end, 24);
+		terminal.sendInput(sgr(35, 9, 1, "M"));
+		terminal.sendInput(sgr(35, 2, 1, "M"));
+		assert.deepEqual(events, ["hover:1"], "a press-only child still owns its cells");
+		events.length = 0;
 		click(terminal, 2, 1);
 		click(terminal, 9, 1);
 		click(terminal, 2, 0);
@@ -445,6 +460,9 @@ describe("immutable frame button registration", () => {
 		assert.deepEqual(events, ["child-right"]);
 		events.length = 0;
 
+		// An ordinary handler can veto the click, so don't advertise the fallback even if it declines a move.
+		terminal.sendInput(sgr(35, 2, 2, "M"));
+		assert.deepEqual(events, []);
 		// Imperative child handler runs before parent structural button: consume stops, decline bubbles, stale route stops.
 		childMode = "consume";
 		click(terminal, 2, 2);
@@ -485,7 +503,7 @@ describe("immutable frame button registration", () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.setLayoutRoot(list);
-		tui.start();
+		withTerminalContext({ TERM: "foot" }, () => tui.start());
 		t.after(() => {
 			tui.stop({ preserveScreen: true });
 			list.dispose();
@@ -537,7 +555,7 @@ describe("immutable frame button registration", () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.setLayoutRoot(view);
-		tui.start();
+		withTerminalContext({ TERM: "foot" }, () => tui.start());
 		t.after(() => tui.stop({ preserveScreen: true }));
 		await terminal.waitForRender();
 
@@ -550,6 +568,11 @@ describe("immutable frame button registration", () => {
 		await terminal.waitForRender();
 		assert.equal(tui.buttonAt(18, 0)?.start, 16);
 		assert.equal(tui.buttonAt(19, 0), undefined);
+		terminal.sendInput(sgr(35, 18, 0, "M"));
+		assert.equal(hovers, 1);
+		hovers = 0;
+		terminal.sendInput(sgr(35, 19, 0, "M"));
+		assert.equal(hovers, 0, "moving onto the thumb must not hover the button underneath");
 		// Dragging the thumb scrolls instead of pressing the button beneath column 19.
 		terminal.sendInput(sgr(0, 19, 0, "M"));
 		terminal.sendInput(sgr(32, 19, 3, "M"));
