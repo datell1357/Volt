@@ -37,6 +37,11 @@ export interface ModelSelectOptions extends DefaultPersistenceOptions {
 	source?: "set" | "cycle";
 }
 
+/** The terminal host resolves a cycle's level before the switch commits and extensions see it. */
+export interface HostModelSelectOptions extends ModelSelectOptions {
+	cycleThinkingLevel?: ThinkingLevel;
+}
+
 export interface ModelSettingsHost {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -167,9 +172,9 @@ export class ModelSettings {
 	/**
 	 * Set model directly.
 	 * Validates that auth is configured, saves to session, and persists as the default unless disabled.
-	 * @throws Error if no auth is configured for the model
+	 * @throws Error if no auth is configured for the model, or if a settings write failed; the switch then stands
 	 */
-	async setModel(model: Model<Api>, options?: ModelSelectOptions): Promise<void> {
+	async setModel(model: Model<Api>, options?: HostModelSelectOptions): Promise<void> {
 		this.host.assertActive();
 		if (!this.host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -178,7 +183,7 @@ export class ModelSettings {
 		const previousModel = this.model;
 		const previousThinkingLevel = this.thinkingLevel;
 		const persistDefault = options?.persistDefault !== false;
-		const thinkingLevel = this.thinkingLevelForModelSwitch(model);
+		const thinkingLevel = this.thinkingLevelForModelSwitch(model, options?.cycleThinkingLevel);
 		await this.commitModelAndThinkingLevel(model, thinkingLevel);
 		this.host.assertActive();
 		const settings = this.host.settingsManager;
@@ -191,10 +196,14 @@ export class ModelSettings {
 		}
 		const saved = persistDefault ? settleSettingsWrites(settings, writes) : settings.flush();
 		this.publishThinkingLevelChange(thinkingLevel, previousThinkingLevel);
-		await saved;
-		this.host.assertActive();
-
-		await this.emitModelSelect(model, previousModel, options?.source ?? "set");
+		// The switch is committed, so extensions hear of it even when a settings write failed.
+		const [save] = await Promise.allSettled([saved]);
+		const [notified] = await Promise.allSettled([
+			this.emitModelSelect(model, previousModel, options?.source ?? "set"),
+		]);
+		// A failed save is the error to report, also when the session was disposed before the event.
+		if (save.status === "rejected") throw save.reason;
+		if (notified.status === "rejected") throw notified.reason;
 	}
 
 	/**
