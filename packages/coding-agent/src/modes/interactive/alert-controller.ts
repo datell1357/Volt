@@ -3,6 +3,7 @@ import type { LiveValue, RpcPromptCacheStatus } from "@hansjm10/volt-protocol";
 import type { Terminal } from "@hansjm10/volt-tui";
 import type { GoalEnd } from "../../core/run-outcome.ts";
 import type { TurnDoneAlert } from "../../core/settings-manager.ts";
+import { playFinishedSound } from "./finished-sound.ts";
 
 const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 
@@ -55,13 +56,21 @@ export class AlertController {
 		const until = status?.kind === "retained" ? status.keepAliveUntil : undefined;
 		if (until === this.cacheAlert?.until) return;
 		this.clearPromptCache();
-		if (until === undefined || this.host.mode() === "off") return;
+		const alert = this.host.mode();
+		if (until === undefined || alert === "off" || alert === "sound") return;
 
 		const timer = setTimeout(
 			() => {
 				this.cacheAlert = undefined;
 				const mode = this.host.mode();
-				if (mode === "off" || this.host.shuttingDown() || this.host.phase()?.run !== undefined) return;
+				if (
+					mode === "off" ||
+					mode === "sound" ||
+					this.host.shuttingDown() ||
+					this.host.phase()?.run !== undefined
+				) {
+					return;
+				}
 				const current = this.host.promptCache();
 				if (current?.kind !== "retained" || current.expiresAt === undefined) return;
 				const remaining = current.expiresAt - Date.now();
@@ -93,7 +102,13 @@ export class AlertController {
 		const terminal = this.host.terminal();
 		// Terminals without focus reporting stay "unknown" and should still alert.
 		if (terminal.focusState === "focused") return;
-		if (mode === "notify") {
+		if (mode === "sound") {
+			playFinishedSound(() => {
+				if (this.host.shuttingDown()) return;
+				const current = this.host.terminal();
+				if (current.focusState !== "focused") current.alert();
+			});
+		} else if (mode === "notify") {
 			terminal.notify("Volt", `${message()} · ${basename(this.host.cwd() ?? "")}`);
 		} else {
 			terminal.alert();
