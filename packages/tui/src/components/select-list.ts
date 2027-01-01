@@ -2,6 +2,7 @@ import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { ListWindow } from "../list-window.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
+import { sanitizeText } from "../styled-text.ts";
 import type { Component, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
@@ -74,6 +75,10 @@ export class SelectList implements Component {
 
 	setSelectedIndex(index: number): void {
 		this.selectedIndex = Math.max(0, Math.min(index, this.filteredItems.length - 1));
+	}
+
+	setMaxVisible(maxVisible: number): void {
+		this.maxVisible = Math.max(1, Math.floor(maxVisible));
 	}
 
 	getScrollTop(): number {
@@ -227,7 +232,7 @@ export class SelectList implements Component {
 			const remainingWidth = width - descriptionStart - 2; // -2 for safety
 
 			if (remainingWidth > MIN_DESCRIPTION_WIDTH) {
-				const truncatedDesc = truncateToWidth(descriptionSingleLine, remainingWidth, "");
+				const truncatedDesc = sanitizeText(truncateToWidth(descriptionSingleLine, remainingWidth, ""));
 				if (isSelected) {
 					return this.theme.selectedText(`${prefix}${truncatedValue}${spacing}${truncatedDesc}`);
 				}
@@ -277,13 +282,13 @@ export class SelectList implements Component {
 					item,
 					isSelected,
 				})
-			: truncateToWidth(displayValue, maxWidth, "");
+			: sanitizeText(truncateToWidth(displayValue, maxWidth, ""));
 
-		return truncateToWidth(truncatedValue, maxWidth, "");
+		return this.layout.truncatePrimary ? truncateToWidth(truncatedValue, maxWidth, "") : truncatedValue;
 	}
 
 	private getDisplayValue(item: SelectItem): string {
-		return item.label || item.value;
+		return sanitizeText(item.label || item.value);
 	}
 
 	private notifySelectionChange(): void {

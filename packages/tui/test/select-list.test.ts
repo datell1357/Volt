@@ -77,6 +77,37 @@ describe("SelectList", () => {
 		assert.equal(lineAt(rendered, 1).indexOf("second"), 14);
 	});
 
+	it("adapts visible rows dynamically via setMaxVisible across resizes", () => {
+		const items = Array.from({ length: 6 }, (_, i) => ({ value: `item-${i}`, label: `Item ${i}` }));
+		const list = new SelectList(items, 5, testTheme);
+		list.setSelectedIndex(4);
+		assert.equal(list.render(60).lines.length, 6); // 5 items + scroll info
+
+		list.setMaxVisible(2);
+		const shrunk = list.render(60).lines;
+		assert.equal(shrunk.length, 3); // 2 items + scroll info
+		assert.ok(shrunk.some((line) => line.includes("→ Item 4")));
+	});
+
+	it("sanitizes fallback item.value and avoids embedded SGR resets inside selectedRow", () => {
+		const items = [
+			{
+				value: "\x1b]2;pwned\x07safe-val",
+				label: "",
+				description: "A very long description that will definitely be truncated at narrow width",
+			},
+		];
+		const list = new SelectList(items, 5, {
+			...testTheme,
+			selectedRow: (text) => `<bg>${text}</bg>`,
+		});
+		const line = lineAt(list.render(50).lines, 0);
+		assert.ok(!line.includes("\x1b]2;"));
+		assert.ok(!line.includes("\x1b[0m"));
+		assert.ok(line.startsWith("<bg>→ safe-val"));
+		assert.ok(line.endsWith("</bg>"));
+	});
+
 	it("uses the configured maximum primary column width", () => {
 		const items = [
 			{

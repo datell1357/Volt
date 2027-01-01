@@ -96,10 +96,13 @@ export class ActionBar implements Component, Focusable {
 		return enabled.find((action) => action.id === preferred)?.id ?? enabled[0]?.id;
 	}
 
-	private moveSelection(direction: 1 | -1): void {
+	/** Move selection forward (`1`) or backward (`-1`) across enabled actions, wrapping around. */
+	moveSelection(direction: 1 | -1): void {
 		const enabled = this.props.actions.filter((action) => !action.disabled);
 		if (enabled.length === 0) return;
 		const index = enabled.findIndex((action) => action.id === this.selectedId);
-		this.selectedId = enabled[(index + direction + enabled.length) % enabled.length]!.id;
+		const nextIndex =
+			index < 0 ? (direction > 0 ? 0 : enabled.length - 1) : (index + direction + enabled.length) % enabled.length;
+		this.selectedId = enabled[nextIndex]!.id;
 	}
 }
