@@ -1,7 +1,12 @@
+import { duplexPair } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSessionOptions, type SessionOptionArgs } from "../../../src/cli/agent-options.ts";
+import { ProtocolClient } from "../../../src/client/protocol-client.ts";
 import { resolveCliModel } from "../../../src/core/model-resolver.ts";
+import { createJsonlStreamRpcTransport } from "../../../src/core/protocol/transport/transport.ts";
+import { serveLocalRelay } from "../../../src/daemon/worker/serve-local.ts";
 import { createHarness, type Harness } from "../harness.ts";
+import { createHostHarness } from "../host-harness.ts";
 
 describe("regression #2074: bare CLI model IDs shared by providers", () => {
 	let harness: Harness;
@@ -78,4 +83,45 @@ describe("regression #2074: bare CLI model IDs shared by providers", () => {
 			expect(session({ model: `${id}:high` }).model).toBe(other);
 		}
 	});
+});
+
+it.each([true, false])("reapplies the worker's CLI key policy on attach (key present: %s)", async (hasCliApiKey) => {
+	const harness = await createHostHarness({ models: [{ id: "shared", reasoning: false }] });
+	const [stream, peer] = duplexPair();
+	const client = new ProtocolClient({ followMoves: "reconnect" });
+	try {
+		const conversation = await harness.openStartup();
+		const { session } = conversation;
+		const local = harness.faux.getModel();
+		const other = { ...local, provider: "other" };
+		vi.spyOn(session.modelRegistry, "getAll").mockReturnValue([other, local]);
+		vi.spyOn(session.modelRegistry, "hasConfiguredAuth").mockImplementation((model) => model === local);
+		const setModel = vi.spyOn(session, "setModel").mockResolvedValue(undefined);
+		void serveLocalRelay({
+			host: harness.host,
+			conversation,
+			hasCliApiKey,
+			relay: {
+				preamble: {
+					type: "relay_preamble",
+					kind: "local",
+					relayId: "rl-1",
+					sessionId: conversation.id,
+					clientKey: "terminal",
+					apply: { model: "shared:high" },
+				},
+				stream,
+				finished: () => {},
+			},
+			redirect: {},
+		});
+		await client.connect(createJsonlStreamRpcTransport({ input: peer, output: peer, closeOutput: true }));
+		expect(setModel).toHaveBeenCalledWith(hasCliApiKey ? other : local, { persistDefault: false });
+	} finally {
+		await client.stop();
+		stream.destroy();
+		peer.destroy();
+		vi.restoreAllMocks();
+		await harness.cleanup();
+	}
 });
